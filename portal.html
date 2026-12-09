@@ -114,7 +114,7 @@
 <div class="table-scroll"><table id="my-avail-table"><thead><tr><th>Date</th><th>Avail</th><th>Start</th><th>End</th><th>Notes</th><th>Delete</th></tr></thead><tbody></tbody></table></div>
 </div>
 <div class="card hidden" id="section-schedule">
-<h2 style="margin:0 0 4px">My Schedule</h2><p class="small">Schedules sent by admin appear here. Confirm your availability for each shift. Admin will then decide whether to confirm or remove the shift.</p>
+<h2 style="margin:0 0 4px">My Schedule</h2><p class="small">Schedules sent by admin appear here. Confirm your availability for each shift. You may withdraw your response until admin confirms the shift.</p>
 <div class="table-scroll"><table id="my-schedule-table"><thead><tr><th>Confirm</th><th>Date</th><th>Venue</th><th>Shift</th><th>Start</th><th>End</th><th>Guard</th><th>Note</th><th>Status</th></tr></thead>
 <tbody><tr><td colspan="9">Login to see your schedule.</td></tr></tbody></table></div>
 <p class="small" id="my-schedule-status"></p>
@@ -2406,6 +2406,21 @@ async function confirmScheduleAvailability(scheduleId, shiftIndex){
   }
 }
 
+async function withdrawScheduleAvailability(scheduleId, shiftIndex){
+  const st=document.getElementById("my-schedule-status");
+  if(!authToken){if(st)st.textContent="Login first.";return;}
+  if(!scheduleId){if(st)st.textContent="Missing schedule id.";return;}
+  if(!(await confirmAction("Withdraw your availability for this shift? The shift stays on your schedule, and you can confirm availability again before admin approval.","Withdraw Availability")))return;
+  if(st)st.textContent="Withdrawing availability...";
+  try{
+    await rawApi("/schedules/"+encodeURIComponent(scheduleId)+"/shifts/"+shiftIndex+"/availability",{method:"DELETE",silent:true});
+    await loadMySchedule();
+    if(st)st.textContent="Availability withdrawn. You can confirm again before admin approves.";
+  }catch(e){
+    await loadMySchedule();
+    if(st)st.textContent="Could not withdraw availability: "+(e&&e.message?e.message:String(e));
+  }
+}
 async function confirmScheduleShift(){
   const st=document.getElementById("my-schedule-status");
   if(st)st.textContent="Final shift confirmation is completed by an administrator after you confirm availability.";
@@ -2426,13 +2441,14 @@ async function loadMySchedule(){
     (data||[]).forEach(function(sch){
       const guard=sch.guard||"",note=sch.note||"",scheduleId=sch.id||"";
       (sch.shifts||[]).forEach(function(sh,index){
-        const confirmed=(sch.status==="confirmed"||sh.status==="confirmed");
+        const confirmed=sh.status==="confirmed";
         const available=confirmed||sh.availability_status==="confirmed";
         rows.push({
           date:sh.date,venue:sh.venue||"",shift_code:sh.shift_code||"",start_time:sh.start_time,end_time:sh.end_time,
           guard,note,available,confirmed,scheduleId,shiftIndex:index,
           assignmentUpdatedAt:sh.assignment_updated_at||sch.created_at||"",
           availabilityConfirmedAt:sh.availability_confirmed_at||"",
+          availabilityWithdrawnAt:sh.availability_withdrawn_at||"",
           confirmedAt:sh.confirmed_at||sch.confirmed_at||""
         });
       });
@@ -2453,11 +2469,13 @@ async function loadMySchedule(){
         ?"SHIFT CONFIRMED BY ADMIN ✓ — LOCKED"
         :r.available
           ?"Availability confirmed ✓ — waiting for admin"
-          :"Awaiting your availability";
+          :r.availabilityWithdrawnAt
+            ?"Availability withdrawn — awaiting your response"
+            :"Awaiting your availability";
       const action=r.confirmed
         ?'<span class="schedule-state-confirmed">Shift Confirmed ✓</span>'
         :r.available
-          ?'<span class="schedule-state-waiting-admin">Availability ✓</span>'
+          ?'<span class="schedule-state-waiting-admin">Availability ✓</span><button type="button" class="primary secondary schedule-withdraw-btn">Withdraw Availability</button>'
           :"<button type='button' class='primary schedule-availability-btn'>Confirm Availability</button>";
       const tr=document.createElement("tr");tr.className="guard-schedule-row";
       tr.innerHTML=
@@ -2474,6 +2492,7 @@ async function loadMySchedule(){
         +(r.confirmed&&r.confirmedAt?"<div class='small'>Admin confirmed: "+formatScheduleTimestamp(r.confirmedAt)+"</div>":"")
         +"</td>";
       const ab=tr.querySelector(".schedule-availability-btn");if(ab)ab.addEventListener("click",()=>confirmScheduleAvailability(r.scheduleId,r.shiftIndex));
+      const wb=tr.querySelector(".schedule-withdraw-btn");if(wb)wb.addEventListener("click",()=>withdrawScheduleAvailability(r.scheduleId,r.shiftIndex));
       tbody.appendChild(tr);
     });
   }catch(e){
@@ -2668,7 +2687,7 @@ function confirmationCalendarRows(){
   const rows=[];
   (adminScheduleConfirmationsCache||[]).forEach(function(sch){
     (sch.shifts||[]).forEach(function(sh,index){
-      const isConfirmed=(sch.status==="confirmed"||sh.status==="confirmed");
+      const isConfirmed=sh.status==="confirmed";
       const isAvailable=isConfirmed||sh.availability_status==="confirmed";
       rows.push({
         schedule:sch,shift:sh,index,
@@ -2767,7 +2786,7 @@ async function loadAdminScheduleConfirmations(){
     const confirmedKeys=new Set(),newAvailabilityEvents=[];
     items.slice(0,100).forEach(function(sch){
       (sch.shifts||[]).forEach(function(sh,index){
-        const isConfirmed=(sch.status==="confirmed"||sh.status==="confirmed");
+        const isConfirmed=sh.status==="confirmed";
         const isAvailable=isConfirmed||sh.availability_status==="confirmed";
         const key=String(sch.id)+"-"+index;
         if(isConfirmed){
@@ -2816,8 +2835,8 @@ async function loadAdminScheduleConfirmations(){
       const adminAction="<div class='schedule-confirm-actions'>"+confirmAction+exportAction+deleteAction+"</div>";
       const availabilityText=isAvailable
         ?"AVAILABLE ✓"+(sh.availability_confirmed_at?"<div class='small'>"+formatScheduleTimestamp(sh.availability_confirmed_at)+"</div>":"")
-        :"Awaiting guard";
-      const shiftText=isConfirmed?"CONFIRMED BY ADMIN ✓ — LOCKED":isAvailable?"Ready for admin decision":"Waiting for guard availability";
+        :sh.availability_withdrawn_at?"Withdrawn by guard":"Awaiting guard";
+      const shiftText=isConfirmed?"CONFIRMED BY ADMIN ✓ — LOCKED":isAvailable?"Ready for admin decision":sh.availability_withdrawn_at?"Guard withdrew availability":"Waiting for guard availability";
       const confirmationVenueValues=[...FIXED_VENUES];
       if(sh.venue&&!confirmationVenueValues.includes(sh.venue))confirmationVenueValues.push(sh.venue);
       const confirmationVenueOptions="<option value='' "+(!sh.venue?"selected":"")+">--</option>"

@@ -106,6 +106,8 @@ async def create_schedule(
                 "availability_status": "pending",
                 "availability_confirmed_at": None,
                 "availability_confirmed_by_guard_id": None,
+                "availability_withdrawn_at": None,
+                "availability_withdrawn_by_guard_id": None,
                 "assignment_updated_at": datetime.utcnow(),
             }
         )
@@ -192,6 +194,8 @@ async def create_schedule(
                 "availability_status": "pending",
                 "availability_confirmed_at": None,
                 "availability_confirmed_by_guard_id": None,
+                "availability_withdrawn_at": None,
+                "availability_withdrawn_by_guard_id": None,
                 "assignment_updated_at": now,
             })
             work["shifts"][existing_index] = revised
@@ -426,8 +430,15 @@ async def admin_confirm_schedule(
         item["confirmed_by_admin_id"]=admin_id
         item["confirmed_by_guard_id"]=None
         confirmed_shifts.append(item)
-    await db.schedules.update_one(
-        {"_id": schedule["_id"]},
+    guard_ready_filters = [
+        {f"shifts.{idx}.availability_status": "confirmed", f"shifts.{idx}.status": {"$ne": "confirmed"}}
+        for idx, sh in enumerate(shifts) if sh.get("status") != "confirmed"
+    ]
+    update_filter = {"_id": schedule["_id"]}
+    if guard_ready_filters:
+        update_filter["$and"] = guard_ready_filters
+    result = await db.schedules.update_one(
+        update_filter,
         {"$set": {
             "status": "confirmed",
             "shifts": confirmed_shifts,
@@ -437,7 +448,12 @@ async def admin_confirm_schedule(
             "updated_at": now,
         }},
     )
-    return serialize_schedule(await db.schedules.find_one({"_id": schedule["_id"]}))
+    if result.matched_count != 1:
+        raise HTTPException(status_code=409, detail="Guard availability changed; refresh before confirming shifts")
+    final = await db.schedules.find_one({"_id": schedule["_id"]})
+    if not final or any(sh.get("status") != "confirmed" for sh in (final.get("shifts") or [])):
+        raise HTTPException(status_code=500, detail="Bulk confirmation did not persist to the database")
+    return serialize_schedule(final)
 
 
 @router.post("/{schedule_id}/shifts/{shift_index}/availability")
@@ -476,11 +492,83 @@ async def confirm_shift_availability(
             f"shifts.{shift_index}.availability_status": "confirmed",
             f"shifts.{shift_index}.availability_confirmed_at": now,
             f"shifts.{shift_index}.availability_confirmed_by_guard_id": uid,
+            f"shifts.{shift_index}.availability_withdrawn_at": None,
+            f"shifts.{shift_index}.availability_withdrawn_by_guard_id": None,
             "updated_at": now,
         }},
     )
     doc = await db.schedules.find_one({"_id": doc["_id"]})
     return serialize_schedule(doc)
+
+
+
+@router.delete("/{schedule_id}/shifts/{shift_index}/availability")
+async def withdraw_shift_availability(
+    schedule_id: str,
+    shift_index: int,
+    current_user=Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Undo guard availability before admin confirms this individual shift.
+
+    This keeps the assigned shift and schedule intact. A conditional update prevents
+    withdrawing an admin-confirmed shift even when requests arrive concurrently.
+    """
+    if not ObjectId.is_valid(schedule_id):
+        raise HTTPException(status_code=400, detail="Invalid schedule id")
+    uid = str(current_user["_id"])
+    name = (current_user.get("name") or current_user.get("full_name") or "").strip()
+    email = (current_user.get("email") or "").lower().strip()
+    clauses = [{"guard_id": uid}]
+    if name:
+        clauses.append({"guard_id": None, "guard": name})
+    if email:
+        clauses.append({"guard_id": None, "guard": email})
+    doc = await db.schedules.find_one({"_id": ObjectId(schedule_id), "$or": clauses})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Schedule not found for this guard")
+    shifts = doc.get("shifts") or []
+    if not 0 <= shift_index < len(shifts):
+        raise HTTPException(status_code=404, detail="Shift not found in schedule")
+    shift = shifts[shift_index]
+    if shift.get("status") == "confirmed":
+        raise HTTPException(status_code=409, detail="Admin already confirmed this shift; availability cannot be withdrawn")
+    if shift.get("availability_status") != "confirmed":
+        return serialize_schedule(doc)
+
+    now = datetime.utcnow()
+    result = await db.schedules.update_one(
+        {
+            "_id": doc["_id"],
+            "$or": clauses,
+            f"shifts.{shift_index}.status": {"$ne": "confirmed"},
+            f"shifts.{shift_index}.availability_status": "confirmed",
+        },
+        {"$set": {
+            f"shifts.{shift_index}.availability_status": "pending",
+            f"shifts.{shift_index}.availability_confirmed_at": None,
+            f"shifts.{shift_index}.availability_confirmed_by_guard_id": None,
+            f"shifts.{shift_index}.availability_withdrawn_at": now,
+            f"shifts.{shift_index}.availability_withdrawn_by_guard_id": uid,
+            "updated_at": now,
+        }},
+    )
+    fresh = await db.schedules.find_one({"_id": doc["_id"], "$or": clauses})
+    if not fresh:
+        raise HTTPException(status_code=404, detail="Schedule no longer found for this guard")
+    after_shifts = fresh.get("shifts") or []
+    if not 0 <= shift_index < len(after_shifts):
+        raise HTTPException(status_code=409, detail="Shift changed while withdrawing availability; refresh schedule")
+    after = after_shifts[shift_index]
+    if result.matched_count != 1:
+        if after.get("status") == "confirmed":
+            raise HTTPException(status_code=409, detail="Admin already confirmed this shift; availability cannot be withdrawn")
+        if after.get("availability_status") == "confirmed":
+            raise HTTPException(status_code=409, detail="Availability changed before withdrawal; refresh and try again")
+        return serialize_schedule(fresh)
+    if after.get("status") == "confirmed" or after.get("availability_status") != "pending":
+        raise HTTPException(status_code=409, detail="Availability was not withdrawn; refresh and contact administration")
+    return serialize_schedule(fresh)
 
 
 @router.post("/{schedule_id}/shifts/{shift_index}/confirm")
